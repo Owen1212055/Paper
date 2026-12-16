@@ -3,18 +3,19 @@ From: Owen1212055 <23108066+Owen1212055@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 21:43:27 -0500
 Subject: [PATCH] Sync entity tracker on teleport
 
-When an entity with an update interval teleports within a dimension,
-vanilla only notifies its passengers. The tracker's position base stays
-at the pre-teleport position until the next update interval, so a player
-that starts tracking the entity in that window is spawned at the old
-position, and small teleports are sent to existing trackers as deltas
-that the client interpolates instead of snapping.
+A teleported entity's tracker keeps its old position until its next
+update, so a player who starts tracking it in that window is shown it
+at the old spot. Sync the tracker on teleport.
 
-Send a position sync to existing trackers on teleport and move the
-position base to the destination immediately.
+Player teleports skipped this, and a player's riders only followed on
+its next tick. They could be shown at the old spot, dragged there by a
+client that saw the player there, or left behind when the old chunk
+unloaded first. Move the riders with the player and sync its tracker on
+teleport, sync a player whose tracker is in another chunk before showing
+it to someone, and spawn passengers at their real position.
 
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index db0f4c2bb30a057c22dae1c6155781812bb27d4b..f3154bc448a990bbb18b2f58144d639a21678e1f 100644
+index db0f4c2bb30a057c22dae1c6155781812bb27d4b..204fc632f0759864564a3c8515f9a92333c6d005 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
 @@ -341,6 +341,20 @@ public class ServerEntity {
@@ -38,8 +39,45 @@ index db0f4c2bb30a057c22dae1c6155781812bb27d4b..f3154bc448a990bbb18b2f58144d639a
      public void removePairing(final ServerPlayer player) {
          // Paper start - Rework map holder tracking
          if (this.mapFrameViewers.remove(player)) {
+@@ -411,6 +425,16 @@ public class ServerEntity {
+             // CraftBukkit end
+         }
+ 
++        // Paper start - Sync entity tracker on teleport - passengers are never sent a position, so spawn them where they are
++        if (this.entity.isPassenger()) {
++            this.positionCodec.setBase(this.entity.trackingPosition());
++            this.wasRiding = true;
++        } else if (this.entity instanceof ServerPlayer
++            && (net.minecraft.core.SectionPos.blockToSectionCoord(this.getPositionBase().x()) != this.entity.chunkPosition().x()
++                || net.minecraft.core.SectionPos.blockToSectionCoord(this.getPositionBase().z()) != this.entity.chunkPosition().z())) {
++            this.onTeleport(); // the client always ticks players, so one spawned in a chunk it has not loaded would drag its riders (real or plugin-sent) there
++        }
++        // Paper end - Sync entity tracker on teleport
+         Packet<ClientGamePacketListener> packet = this.entity.getAddEntityPacket(this);
+         broadcast.accept(packet);
+         if (this.trackedDataValues != null) {
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 55b100b172f4860755197f3d3f0ebc5227c301fc..820115d5e45cbfff5c1e9bd3a091243ce0591943 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1977,6 +1977,15 @@ public class ServerGamePacketListenerImpl
+         }
+ 
+         this.player.teleportSetPosition(destination, relatives);
++        // Paper start - Sync entity tracker on teleport - riders move with the player, and new viewers see it where it is
++        if (this.player.valid) { // not while changing level: a rider kept by a cancelled dismount is still in the old one
++            this.player.teleportPassengers();
++        }
++        final net.minecraft.server.level.ChunkMap.TrackedEntity tracker = this.player.moonrise$getTrackedEntity();
++        if (tracker != null && !this.player.isPassenger() && !tracker.serverEntity.getPositionBase().equals(this.player.trackingPosition())) { // a setback that does not move the player has nothing to tell viewers
++            tracker.serverEntity.onTeleport();
++        }
++        // Paper end - Sync entity tracker on teleport
+         this.awaitingPositionFromClient = this.player.position();
+         // CraftBukkit start - update last location
+         this.lastPosX = this.awaitingPositionFromClient.x;
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index a8fe1ff17461cf2ba25f4b2aa508319d71557dbc..8c1ab6bb8b03ecba4ee26544e583fd391e0c5731 100644
+index 1a9fd4e668f92d51007d31873f2c01364b6197c2..4e522b5885e26ddc705adf82d40218d332e5e51a 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
 @@ -4394,6 +4394,13 @@ public abstract class Entity
